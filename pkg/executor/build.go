@@ -2244,10 +2244,6 @@ func BuildImages(bakeTargets []*config.KanikoOptions, outputs chan<- *Output) (r
 			if s.Push || s.Final || isTarget {
 				buildTargets[s.Index] = true
 			}
-			if s.Push {
-				// push stage cannot be squashed
-				stagesDependencies[s.Index] = 1
-			}
 			position[s.Index] = i
 		}
 		for _, s := range slices.Backward(kanikoStages) {
@@ -2282,7 +2278,7 @@ func BuildImages(bakeTargets []*config.KanikoOptions, outputs chan<- *Output) (r
 	squash:
 		for i, s := range kanikoStages {
 			if buildTargets[s.Index] || stagesDependencies[s.Index] > 0 || copyDependencies[s.Index] > 0 {
-				if s.BaseImageStoredLocally && stagesDependencies[s.BaseImageIndex] == 1 && copyDependencies[s.BaseImageIndex] == 0 && len(s.Reset) == 0 {
+				if s.BaseImageStoredLocally && !kanikoStages[position[s.BaseImageIndex]].Push && stagesDependencies[s.BaseImageIndex] == 1 && copyDependencies[s.BaseImageIndex] == 0 && len(s.Reset) == 0 {
 					sb := kanikoStages[position[s.BaseImageIndex]]
 					for _, c := range sb.Commands {
 						_, isOnbuild := c.(*instructions.OnbuildCommand)
