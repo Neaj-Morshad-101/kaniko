@@ -2421,8 +2421,6 @@ func DoBuild(opts *config.KanikoOptions) (out *Output, retErr error) {
 	remoteBaseImage := make([]v1.Image, lastStage.Index+1)
 	heldStage := -1
 	for _, stage := range kanikoStages {
-		// a planned cache hit can leave a stage off the filesystem, then nothing is inherited from it
-		inheritFS := stage.InheritFS && heldStage == stage.BaseImageIndex
 		remoteBase[stage.Index] = stage
 		if stage.BaseImageStoredLocally {
 			remoteBase[stage.Index] = remoteBase[stage.BaseImageIndex]
@@ -2476,7 +2474,8 @@ func DoBuild(opts *config.KanikoOptions) (out *Output, retErr error) {
 		}
 		sb.layerActions = layerActions[stage.Index]
 		sb.dirtyFS = heldStage >= 0
-		sb.inheritFS = inheritFS
+		// a planned cache hit can leave a stage off the filesystem, then nothing is inherited from it
+		sb.inheritFS = stage.InheritFS && heldStage == stage.BaseImageIndex
 		logrus.Infof("Building stage '%v' [idx: '%v', base-idx: '%v']",
 			stage.BaseName, stage.Index, stage.BaseImageIndex)
 
@@ -3091,13 +3090,6 @@ func sharedRemoteImages(stages []config.KanikoStage, plannedUnpack map[int]bool,
 	return shared, nil
 }
 
-func declaresVolume(stage config.KanikoStage) bool {
-	return slices.ContainsFunc(stage.Commands, func(c instructions.Command) bool {
-		_, ok := c.(*instructions.VolumeCommand)
-		return ok
-	})
-}
-
 // sync with the filesystem reuse in stageBuilder.build and DoBuild
 func planStageReuse(stages []config.KanikoStage, unpacks map[int]bool, opts *config.KanikoOptions) []config.KanikoStage {
 	planned := slices.Clone(stages)
@@ -3105,7 +3097,10 @@ func planStageReuse(stages []config.KanikoStage, unpacks map[int]bool, opts *con
 	for i, s := range planned {
 		if !unpacks[s.Index] && !(s.Index == 0 && opts.InitialFSUnpacked) {
 			// VOLUME changes what a later cleanup keeps, so the held filesystem has to go before it runs
-			if declaresVolume(s) {
+			if slices.ContainsFunc(s.Commands, func(c instructions.Command) bool {
+				_, ok := c.(*instructions.VolumeCommand)
+				return ok
+			}) {
 				held = -1
 			}
 			continue
