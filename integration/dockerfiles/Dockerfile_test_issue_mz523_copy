@@ -1,6 +1,4 @@
 # mz523: a stage with a single FROM child is handed over without being saved.
-# The child must see the files of base.
-# COPY --from=base must still work.
 FROM busybox AS base
 RUN echo base > /base
 
