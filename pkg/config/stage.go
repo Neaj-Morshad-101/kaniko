@@ -37,8 +37,9 @@ type KanikoStage struct {
 	Platform               string
 	Reset                  []string
 	// set by planStageReuse in pkg/executor, all false means no reuse
-	HandOver     bool // the image goes to the only child in memory instead of being saved
-	BaseInMemory bool
-	InheritFS    bool
-	KeepFS       bool
+	HandOver      bool // the image goes to the only child in memory instead of being saved
+	BaseInMemory  bool
+	InheritFS     bool
+	KeepFS        bool
+	DeferSnapshot bool // the child snapshots the changes of this stage
 }
