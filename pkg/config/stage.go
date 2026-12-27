@@ -36,4 +36,7 @@ type KanikoStage struct {
 	Index                  int
 	Platform               string
 	Reset                  []string
+	// set by planStageReuse in pkg/executor, all false means no reuse
+	InheritFS bool
+	KeepFS    bool
 }

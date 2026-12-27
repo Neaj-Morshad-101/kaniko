@@ -93,6 +93,7 @@ type snapShotter interface {
 	MetadataRewritten([]string) map[string]snapshot.Rewritten
 	TrackLayer([]string, []string) error
 	Reset()
+	Synced() bool
 }
 
 // stageBuilder contains all fields necessary to build one stage of a Dockerfile
@@ -113,6 +114,8 @@ type stageBuilder struct {
 	layerActions    map[int]layerAction
 	push            bool
 	saveStage       bool
+	dirtyFS         bool
+	inheritFS       bool
 }
 
 type layerAction int
@@ -750,7 +753,23 @@ func (s *stageBuilder) build(compositeKey CompositeCache, opts *config.KanikoOpt
 	unpacked := shouldUnpack || (s.index == 0 && opts.InitialFSUnpacked)
 	needsRootFS := unpacked
 
-	if shouldUnpack {
+	// VOLUME changes what a later cleanup keeps, so the held filesystem has to go before it runs.
+	if s.dirtyFS && (shouldUnpack && !s.inheritFS || !shouldUnpack && slices.ContainsFunc(s.cmds, func(c commands.DockerCommand) bool {
+		_, ok := c.(*commands.VolumeCommand)
+		return ok
+	})) {
+		err := util.DeleteFilesystem()
+		if err != nil {
+			return false, fmt.Errorf("deleting file system before stage %d: %w", s.index, err)
+		}
+		snapshotter.Reset()
+		s.dirtyFS = false
+	}
+	reuseFS := shouldUnpack && s.inheritFS
+
+	if reuseFS {
+		logrus.Info("Reusing the filesystem of the base stage.")
+	} else if shouldUnpack {
 		t := timing.StartCounted("FS Unpacking")
 
 		retryFunc := func() error {
@@ -769,9 +788,9 @@ func (s *stageBuilder) build(compositeKey CompositeCache, opts *config.KanikoOpt
 		logrus.Info("Skipping unpacking as no commands require it.")
 	}
 
-	initSnapshotTaken := false
+	initSnapshotTaken := reuseFS && snapshotter.Synced()
 	origins := map[string]snapshot.LayerOrigin{}
-	if opts.SingleSnapshot {
+	if opts.SingleSnapshot && !initSnapshotTaken {
 		t := timing.StartCounted("Initial FS snapshot")
 		err := snapshotter.Init()
 		t.End()
@@ -1858,7 +1877,9 @@ func RenderStages(w io.Writer, stages []config.KanikoStage, cacheInfo []*stageCa
 		var layers []pushedLayer
 		var mediaType types.MediaType
 		if s.BaseImageStoredLocally {
-			printf("  UNPACK %s%d\n", config.KanikoIntermediateStagesDir, s.BaseImageIndex)
+			if !s.InheritFS {
+				printf("  UNPACK %s%d\n", config.KanikoIntermediateStagesDir, s.BaseImageIndex)
+			}
 			// The stored stage is read back from its layout, which does not know where a layer came from.
 			for _, l := range stageLayers[s.BaseImageIndex] {
 				layers = append(layers, pushedLayer{name: l.name, key: l.key})
@@ -2042,7 +2063,7 @@ func RenderStages(w io.Writer, stages []config.KanikoStage, cacheInfo []*stageCa
 		if len(filesToSave) > 0 {
 			printf("SAVE FILES %v %s%d\n", filesToSave, config.KanikoInterStageDepsDir, s.Index)
 		}
-		if !config.FF.ImageStages || needsRootFS {
+		if !config.FF.ImageStages || needsRootFS && !s.KeepFS {
 			printf("CLEAN\n")
 		}
 		printf("\n")
@@ -2282,10 +2303,18 @@ func DoBuild(opts *config.KanikoOptions) (out *Output, retErr error) {
 		}
 	}
 
+	if config.FF.SkipInterstageCleanup && config.FF.ImageStages {
+		unpacks, err := needsUnpack(kanikoStages, cacheInfo, layerActions, crossStageDependencies, mountDependencies, opts, fileContext)
+		if err != nil {
+			return nil, err
+		}
+		kanikoStages = planStageReuse(kanikoStages, unpacks, opts)
+	}
+
 	var sharedRemote map[string]bool
 	var plannedUnpack map[int]bool
 	if config.FF.SharedBaseCache {
-		plannedUnpack, err = needsUnpack(kanikoStages, cacheInfo, crossStageDependencies, mountDependencies, opts, fileContext)
+		plannedUnpack, err = needsUnpack(kanikoStages, cacheInfo, nil, crossStageDependencies, mountDependencies, opts, fileContext)
 		if err != nil {
 			return nil, err
 		}
@@ -2390,7 +2419,10 @@ func DoBuild(opts *config.KanikoOptions) (out *Output, retErr error) {
 	// the stage whose remote base sits at the bottom of each stage's chain of local bases
 	remoteBase := make([]config.KanikoStage, lastStage.Index+1)
 	remoteBaseImage := make([]v1.Image, lastStage.Index+1)
+	heldStage := -1
 	for _, stage := range kanikoStages {
+		// a planned cache hit can leave a stage off the filesystem, then nothing is inherited from it
+		inheritFS := stage.InheritFS && heldStage == stage.BaseImageIndex
 		remoteBase[stage.Index] = stage
 		if stage.BaseImageStoredLocally {
 			remoteBase[stage.Index] = remoteBase[stage.BaseImageIndex]
@@ -2443,6 +2475,8 @@ func DoBuild(opts *config.KanikoOptions) (out *Output, retErr error) {
 			sb.plannedUnpack = &planned
 		}
 		sb.layerActions = layerActions[stage.Index]
+		sb.dirtyFS = heldStage >= 0
+		sb.inheritFS = inheritFS
 		logrus.Infof("Building stage '%v' [idx: '%v', base-idx: '%v']",
 			stage.BaseName, stage.Index, stage.BaseImageIndex)
 
@@ -2504,6 +2538,11 @@ func DoBuild(opts *config.KanikoOptions) (out *Output, retErr error) {
 		needsRootFS, err := sb.build(*compositeKey, stageOpts, fileContext, snapshotter, crossStageDeps, copySources, stageFinalCacheKeys, externalImageDigests, layerCache, buildCi)
 		if err != nil {
 			return nil, fmt.Errorf("error building stage: %w", err)
+		}
+		if needsRootFS {
+			heldStage = stage.Index
+		} else if !sb.dirtyFS {
+			heldStage = -1
 		}
 
 		reviewConfig(stage, &sb.cf.Config)
@@ -2660,6 +2699,12 @@ func DoBuild(opts *config.KanikoOptions) (out *Output, retErr error) {
 		if stage.Final {
 			// Final stage must be last, so by definition after Push stage.
 			assert.Assert("executor.build.push-image-nonnull", pushImage != nil, "pushImage is nil")
+			if sb.dirtyFS && !needsRootFS {
+				err := util.DeleteFilesystem()
+				if err != nil {
+					return nil, fmt.Errorf("deleting file system after stage %d: %w", stage.Index, err)
+				}
+			}
 			return &Output{Image: pushImage, Index: pushIndex}, nil
 		}
 		if stage.SaveStage {
@@ -2698,11 +2743,12 @@ func DoBuild(opts *config.KanikoOptions) (out *Output, retErr error) {
 		saveTimer.End()
 
 		// Delete the filesystem
-		if !config.FF.ImageStages || needsRootFS {
+		if !config.FF.ImageStages || heldStage >= 0 && !stage.KeepFS {
 			if err := util.DeleteFilesystem(); err != nil {
 				return nil, fmt.Errorf("deleting file system after stage %d: %w", stage.Index, err)
 			}
 			snapshotter.Reset()
+			heldStage = -1
 		}
 	}
 
@@ -3045,7 +3091,37 @@ func sharedRemoteImages(stages []config.KanikoStage, plannedUnpack map[int]bool,
 	return shared, nil
 }
 
-func needsUnpack(stages []config.KanikoStage, cacheInfo []*stageCacheInfo, crossStageDependencies map[int][]string, mountDependencies map[int][]string, opts *config.KanikoOptions, fileContext util.FileContext) (map[int]bool, error) {
+func declaresVolume(stage config.KanikoStage) bool {
+	return slices.ContainsFunc(stage.Commands, func(c instructions.Command) bool {
+		_, ok := c.(*instructions.VolumeCommand)
+		return ok
+	})
+}
+
+// sync with the filesystem reuse in stageBuilder.build and DoBuild
+func planStageReuse(stages []config.KanikoStage, unpacks map[int]bool, opts *config.KanikoOptions) []config.KanikoStage {
+	planned := slices.Clone(stages)
+	held := -1
+	for i, s := range planned {
+		if !unpacks[s.Index] && !(s.Index == 0 && opts.InitialFSUnpacked) {
+			// VOLUME changes what a later cleanup keeps, so the held filesystem has to go before it runs
+			if declaresVolume(s) {
+				held = -1
+			}
+			continue
+		}
+		if held >= 0 && s.BaseImageStoredLocally && s.BaseImageIndex == planned[held].Index && len(s.Reset) == 0 {
+			planned[i].InheritFS = true
+			for j := held; j < i; j++ {
+				planned[j].KeepFS = true
+			}
+		}
+		held = i
+	}
+	return planned
+}
+
+func needsUnpack(stages []config.KanikoStage, cacheInfo []*stageCacheInfo, layerActions map[int]map[int]layerAction, crossStageDependencies map[int][]string, mountDependencies map[int][]string, opts *config.KanikoOptions, fileContext util.FileContext) (map[int]bool, error) {
 	unpacks := map[int]bool{}
 	for _, s := range stages {
 		switch {
@@ -3061,7 +3137,7 @@ func needsUnpack(stages []config.KanikoStage, cacheInfo []*stageCacheInfo, cross
 					return nil, err
 				}
 				cached := opts.Cache && config.FF.CacheLookahead && cacheInfo[s.Index].cacheHits[jdx]
-				if command != nil && !cached && command.RequiresUnpackedFS() {
+				if command != nil && !cached && layerActions[s.Index][jdx] != layerLoad && command.RequiresUnpackedFS() {
 					unpack = true
 				}
 			}
